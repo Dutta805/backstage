@@ -1,0 +1,27 @@
+catalog:
+  providers:
+    gitlab:
+      monorepoProvider:
+        - id: yourProviderId
+          host: ${GITLAB_HOSTNAME}
+          token: ${GITLAB_ACCESS_TOKEN}
+
+          groupsConfig:
+            projectPath: robo/EngineeringArtifacts/DeveloperPortal/portal-configuration/portal-schedulers-config
+            ref: dev
+            filePath: monorepo-config.json
+
+          branch: dev
+          entityFilename: catalog-info.yaml
+          skipForkedRepos: true
+          includeArchivedRepos: false
+          includePaths:
+            - "**/catalog-info.yaml"
+
+          schedule:
+            frequency:
+              minutes: 5
+            initialDelay:
+              seconds: 10
+            timeout:
+              hours: 1
