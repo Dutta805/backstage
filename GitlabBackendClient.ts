@@ -9,6 +9,14 @@ export type GitlabProject = {
   forked_from_project?: unknown;
 };
 
+export type GitlabTreeItem = {
+  id?: string;
+  name: string;
+  type: 'tree' | 'blob' | 'commit';
+  path: string;
+  mode?: string;
+};
+
 export type GitlabSubgroup = {
   id: number;
   full_path: string;
@@ -86,20 +94,47 @@ export class GitlabBackendClient {
     return this.api<GitlabSubgroup[]>(url.toString());
   }
 
-  // You can implement this using GitLab search API or repository tree API.
-  // This placeholder assumes you already have logic; replace with your working implementation.
   async findFilesByPattern(
     projectId: number,
     pattern: string,
     ref: string,
-  ): Promise<GitlabFileMatch[]> {
-    // Implement using:
-    // - /projects/:id/repository/tree?ref=...&recursive=true
-    // then filter with minimatch
-    //
-    // Keeping this as a stub so your real existing implementation can be dropped in.
-    throw new Error(
-      `findFilesByPattern not implemented. Implement using repository tree + minimatch for pattern=${pattern}, ref=${ref}`,
-    );
+  ): Promise<{ path: string }[]> {
+    const allItems: GitlabTreeItem[] = [];
+    const perPage = 100;
+
+    // GitLab uses page-based pagination here
+    for (let page = 1; page <= 200; page++) {
+      const url = new URL(`${this.apiBase}/projects/${projectId}/repository/tree`);
+      url.searchParams.set('ref', ref);
+      url.searchParams.set('recursive', 'true');
+      url.searchParams.set('per_page', String(perPage));
+      url.searchParams.set('page', String(page));
+
+      const pageItems = await this.api<GitlabTreeItem[]>(url.toString());
+      allItems.push(...pageItems);
+
+      // stop when last page is smaller than per_page
+      if (pageItems.length < perPage) break;
+    }
+
+    // Only files (blobs)
+    const files = allItems.filter(i => i.type === 'blob');
+
+    // Match with minimatch against full path
+    const matches = files
+      .filter(f =>
+        minimatch(f.path, pattern, {
+          dot: true,        // include dotfiles
+          nocase: false,    // keep case sensitivity (Git paths are case sensitive)
+          matchBase: false, // match against full path, not just basename
+        }),
+      )
+      .map(f => ({ path: f.path }));
+
+    // Optional: de-dup just in case
+    const unique = new Map<string, { path: string }>();
+    for (const m of matches) unique.set(m.path, m);
+
+    return [...unique.values()];
   }
 }
