@@ -1,151 +1,248 @@
-// packages/backend/src/modules/catalog-monorepo-gitlab/MonorepoGitlabEntityProvider.ts
-import {
-  EntityProvider,
-  EntityProviderConnection,
-} from '@backstage/plugin-catalog-node';
-import { LoggerService } from '@backstage/backend-plugin-api';
+// packages/backend/src/plugins/catalog-monorepo-gitlab/MonorepoGitlabEntityProvider.ts
+import { LoggerService, SchedulerService } from '@backstage/backend-plugin-api';
+import { EntityProvider, EntityProviderConnection } from '@backstage/plugin-catalog-node';
 import { LocationSpec } from '@backstage/plugin-catalog-common';
 import { locationSpecToLocationEntity } from '@backstage/plugin-catalog-node';
-import { Config } from '@backstage/config';
-import fetch from 'cross-fetch';
-import { GitlabBackendClient, GitlabProject } from './GitlabBackendClient';
+import fetch from 'node-fetch';
+import { GitlabBackendClient } from './GitlabBackendClient';
 
-export type MonorepoGroupConfig = {
-  path: string;
-  includeSubgroups: boolean;
-  branch: string;
-  includePaths: string[];
+type RemoteGroupsConfig = {
+  projectPath: string; // repo that contains monorepo-config.json
+  ref: string;
+  filePath: string;
 };
 
-export type MonorepoGroupsConfig = {
+type MonorepoConfigJson = {
   version: number;
-  groups: MonorepoGroupConfig[];
+  groups: Array<{
+    path: string; // group full path
+    includeSubgroups?: boolean;
+    branch?: string;
+    includePaths: string[]; // e.g. ["**/catalog-info.yaml"]
+  }>;
 };
 
-export type MonorepoGitlabEntityProviderConfig = {
-  id: string;
-  host: string;
-  token: string;
-
-  groupsConfig: {
-    projectPath: string;
-    ref: string;
-    filePath: string;
-  };
-
-  branch?: string;
-  entityFilename?: string;
-  skipForkedRepos?: boolean;
-  includeArchivedRepos?: boolean;
-  includePaths?: string[];
-
-  schedule?: {
-    frequency?: { minutes?: number; hours?: number; days?: number };
-    timeout?: { minutes?: number; hours?: number };
-    initialDelay?: { seconds?: number; minutes?: number };
-  };
-
-  /** NEW: baseUrl of your backstage backend, e.g. http://localhost:7007 */
+type FromConfigOpts = {
+  providerConfig: any; // Config instance from @backstage/config
+  logger: LoggerService;
+  scheduler: SchedulerService;
+  gitlabClient: GitlabBackendClient;
   backstageBaseUrl: string;
-
-  /** NEW: a backend token that is allowed to call POST /api/catalog/locations */
-  backstageCatalogBearerToken: string;
+  backstageCatalogBearerToken?: string;
 };
 
 export class MonorepoGitlabEntityProvider implements EntityProvider {
   private connection?: EntityProviderConnection;
-  private readonly client: GitlabBackendClient;
 
-  constructor(
-    private readonly config: MonorepoGitlabEntityProviderConfig,
-    private readonly logger: LoggerService,
-  ) {
-    const apiBase = `https://${config.host}/api/v4`;
-    this.client = new GitlabBackendClient(apiBase, config.token);
+  private readonly logger: LoggerService;
+  private readonly scheduler: SchedulerService;
+  private readonly gitlab: GitlabBackendClient;
 
-    this.logger.info(`Initialized MonorepoGitlabEntityProvider: ${config.id}`);
+  private readonly providerName: string;
+  private readonly host: string;
+
+  private readonly entityFilename: string;
+  private readonly skipForkedRepos: boolean;
+  private readonly skipArchivedRepos: boolean;
+
+  private readonly groupsConfig: RemoteGroupsConfig;
+
+  private readonly scheduleFrequencyMs: number;
+  private readonly initialDelayMs: number;
+  private readonly timeoutMs: number;
+
+  private readonly backstageBaseUrl: string;
+  private readonly backstageCatalogBearerToken?: string;
+
+  static fromConfig(opts: FromConfigOpts): MonorepoGitlabEntityProvider {
+    const providerName = opts.providerConfig.getOptionalString('id') ?? 'monorepoProvider';
+
+    const scheduleCfg = opts.providerConfig.getOptionalConfig('schedule');
+    const frequencyMinutes = scheduleCfg?.getOptionalNumber('frequency.minutes') ?? 5;
+    const initialDelaySeconds = scheduleCfg?.getOptionalNumber('initialDelay.seconds') ?? 10;
+
+    // Your screenshot shows timeout: { hours: 1 } – support that
+    const timeoutHours = scheduleCfg?.getOptionalNumber('timeout.hours') ?? 1;
+
+    const groupsCfg = opts.providerConfig.getConfig('groupsConfig');
+
+    return new MonorepoGitlabEntityProvider({
+      providerName,
+      logger: opts.logger,
+      scheduler: opts.scheduler,
+      gitlab: opts.gitlabClient,
+      host: opts.providerConfig.getString('host'),
+
+      entityFilename: opts.providerConfig.getOptionalString('entityFilename') ?? 'catalog-info.yaml',
+      skipForkedRepos: opts.providerConfig.getOptionalBoolean('skipForkedRepos') ?? true,
+      skipArchivedRepos: opts.providerConfig.getOptionalBoolean('skipArchivedRepos') ?? true,
+
+      groupsConfig: {
+        projectPath: groupsCfg.getString('projectPath'),
+        ref: groupsCfg.getString('ref'),
+        filePath: groupsCfg.getString('filePath'),
+      },
+
+      scheduleFrequencyMs: frequencyMinutes * 60_000,
+      initialDelayMs: initialDelaySeconds * 1000,
+      timeoutMs: timeoutHours * 60 * 60 * 1000,
+
+      backstageBaseUrl: opts.backstageBaseUrl,
+      backstageCatalogBearerToken: opts.backstageCatalogBearerToken,
+    });
   }
 
-  static fromConfig(options: {
-    config: Config;
-    logger: LoggerService;
-  }): MonorepoGitlabEntityProvider[] {
-    const cfg = options.config.getConfig('catalog.providers.gitlab.monorepoProvider');
+  private constructor(private readonly opts: any) {
+    this.providerName = opts.providerName;
+    this.logger = opts.logger;
+    this.scheduler = opts.scheduler;
+    this.gitlab = opts.gitlab;
+    this.host = opts.host;
 
-    const providerConfig: MonorepoGitlabEntityProviderConfig = {
-      id: cfg.getOptionalString('id') ?? 'monorepoProvider',
-      host: cfg.getString('host'),
-      token: cfg.getString('token'),
-      groupsConfig: {
-        projectPath: cfg.getString('groupsConfig.projectPath'),
-        ref: cfg.getString('groupsConfig.ref'),
-        filePath: cfg.getString('groupsConfig.filePath'),
-      },
-      branch: cfg.getOptionalString('branch') ?? 'main',
-      entityFilename: cfg.getOptionalString('entityFilename') ?? 'catalog-info.yaml',
-      skipForkedRepos: cfg.getOptionalBoolean('skipForkedRepos') ?? true,
-      includeArchivedRepos: cfg.getOptionalBoolean('includeArchivedRepos') ?? false,
-      includePaths: cfg.getOptionalStringArray('includePaths') ?? ['**/catalog-info.yaml'],
-      schedule: cfg.getOptionalConfig('schedule')
-        ? {
-            frequency: cfg.getOptionalConfig('schedule.frequency')
-              ? {
-                  minutes: cfg.getOptionalNumber('schedule.frequency.minutes') ?? undefined,
-                  hours: cfg.getOptionalNumber('schedule.frequency.hours') ?? undefined,
-                  days: cfg.getOptionalNumber('schedule.frequency.days') ?? undefined,
-                }
-              : undefined,
-            timeout: cfg.getOptionalConfig('schedule.timeout')
-              ? {
-                  minutes: cfg.getOptionalNumber('schedule.timeout.minutes') ?? undefined,
-                  hours: cfg.getOptionalNumber('schedule.timeout.hours') ?? undefined,
-                }
-              : undefined,
-            initialDelay: cfg.getOptionalConfig('schedule.initialDelay')
-              ? {
-                  seconds: cfg.getOptionalNumber('schedule.initialDelay.seconds') ?? undefined,
-                  minutes: cfg.getOptionalNumber('schedule.initialDelay.minutes') ?? undefined,
-                }
-              : undefined,
-          }
-        : undefined,
+    this.entityFilename = opts.entityFilename;
+    this.skipForkedRepos = opts.skipForkedRepos;
+    this.skipArchivedRepos = opts.skipArchivedRepos;
 
-      // NEW (required for fixing the location/import UX)
-      backstageBaseUrl: cfg.getString('backstageBaseUrl'),
-      backstageCatalogBearerToken: cfg.getString('backstageCatalogBearerToken'),
-    };
+    this.groupsConfig = opts.groupsConfig;
 
-    // Returning array keeps parity with other providers, and allows future multi-id config.
-    return [new MonorepoGitlabEntityProvider(providerConfig, options.logger)];
+    this.scheduleFrequencyMs = opts.scheduleFrequencyMs;
+    this.initialDelayMs = opts.initialDelayMs;
+    this.timeoutMs = opts.timeoutMs;
+
+    this.backstageBaseUrl = opts.backstageBaseUrl;
+    this.backstageCatalogBearerToken = opts.backstageCatalogBearerToken;
   }
 
   getProviderName(): string {
-    return `monorepo-gitlab-${this.config.id}`;
+    return `monorepo-gitlab:${this.providerName}`;
   }
 
   async connect(connection: EntityProviderConnection): Promise<void> {
     this.connection = connection;
-    this.logger.info(`Connected ${this.getProviderName()}`);
+
+    // Schedule refresh
+    await this.scheduler.scheduleTask({
+      id: this.getProviderName(),
+      frequency: { milliseconds: this.scheduleFrequencyMs },
+      timeout: { milliseconds: this.timeoutMs },
+      initialDelay: { milliseconds: this.initialDelayMs },
+      fn: async () => {
+        await this.refresh();
+      },
+    });
+
+    this.logger.info(`[${this.getProviderName()}] scheduled refresh registered`);
+  }
+
+  private gitlabBlobUrl(projectPath: string, ref: string, filePath: string): string {
+    // This is the “blob” URL that Backstage GitLab integration can read
+    return `https://${this.host}/${projectPath}/-/blob/${encodeURIComponent(ref)}/${filePath}`;
+  }
+
+  private async readRemoteMonorepoConfig(): Promise<MonorepoConfigJson> {
+    const raw = await this.gitlab.getFile({
+      projectPath: this.groupsConfig.projectPath,
+      ref: this.groupsConfig.ref,
+      filePath: this.groupsConfig.filePath,
+    });
+
+    try {
+      return JSON.parse(raw) as MonorepoConfigJson;
+    } catch (e) {
+      throw new Error(
+        `Failed to parse ${this.groupsConfig.projectPath}@${this.groupsConfig.ref}:${this.groupsConfig.filePath} as JSON: ${(e as Error).message}`,
+      );
+    }
+  }
+
+  /**
+   * ✅ This is the missing piece for your issue:
+   * register into the Location Store (what /api/catalog/locations and /create uses)
+   */
+  private async upsertLocationsInLocationStore(locations: LocationSpec[]): Promise<void> {
+    if (!this.backstageCatalogBearerToken) return;
+
+    const existing = await fetch(`${this.backstageBaseUrl}/api/catalog/locations`, {
+      headers: { Authorization: `Bearer ${this.backstageCatalogBearerToken}` },
+    });
+
+    if (!existing.ok) {
+      const t = await existing.text().catch(() => '');
+      this.logger.warn(`[${this.getProviderName()}] Failed to list locations: ${existing.status} ${t}`);
+      return;
+    }
+
+    const existingJson = (await existing.json()) as Array<{ data: { target: string; type: string } }>;
+    const existingSet = new Set(existingJson.map(e => `${e.data.type}::${e.data.target}`));
+
+    const toCreate = locations.filter(l => !existingSet.has(`${l.type}::${l.target}`));
+    if (!toCreate.length) {
+      this.logger.debug(`[${this.getProviderName()}] No new locations to register`);
+      return;
+    }
+
+    this.logger.info(`[${this.getProviderName()}] Registering ${toCreate.length} new locations into Location Store`);
+
+    for (const loc of toCreate) {
+      const resp = await fetch(`${this.backstageBaseUrl}/api/catalog/locations`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${this.backstageCatalogBearerToken}`,
+        },
+        body: JSON.stringify({
+          type: loc.type,
+          target: loc.target,
+        }),
+      });
+
+      // If it races, 409 can happen; ignore
+      if (!resp.ok && resp.status !== 409) {
+        const t = await resp.text().catch(() => '');
+        this.logger.warn(
+          `[${this.getProviderName()}] Failed to create location ${loc.type}:${loc.target} -> ${resp.status} ${t}`,
+        );
+      }
+    }
   }
 
   async refresh(): Promise<void> {
-    if (!this.connection) {
-      throw new Error('MonorepoGitlabEntityProvider not connected');
-    }
+    if (!this.connection) throw new Error('Provider not connected');
 
-    const groupsConfig = await this.fetchGroupsConfig();
-    this.logger.info(`Loaded remote groups config: ${groupsConfig.groups.length} group(s)`);
+    const started = Date.now();
+    this.logger.info(`[${this.getProviderName()}] Refresh started`);
+
+    const cfg = await this.readRemoteMonorepoConfig();
 
     const allLocations: LocationSpec[] = [];
 
-    for (const group of groupsConfig.groups) {
-      this.logger.info(`Processing group: ${group.path}`);
+    for (const group of cfg.groups ?? []) {
+      const groupPath = group.path;
+      const includeSubgroups = !!group.includeSubgroups;
+      const ref = group.branch ?? 'main';
 
-      const groupLocations = await this.processGroup(group);
-      allLocations.push(...groupLocations);
+      const includePatterns = group.includePaths?.length ? group.includePaths : [`**/${this.entityFilename}`];
+
+      const projects = await this.gitlab.listGroupProjects(groupPath, { includeSubgroups });
+
+      for (const p of projects) {
+        if (this.skipArchivedRepos && p.archived) continue;
+        if (this.skipForkedRepos && p.forked_from_project) continue;
+
+        for (const pattern of includePatterns) {
+          const paths = await this.gitlab.findFilesByPattern(p.id, pattern, ref);
+          for (const filePath of paths) {
+            const target = this.gitlabBlobUrl(p.path_with_namespace, ref, filePath);
+            allLocations.push({ type: 'url', target });
+          }
+        }
+      }
     }
 
-    // 1) Your existing approach: publish Location ENTITIES via applyMutation
+    // ✅ Key fix: register into Location Store so /api/catalog/locations + /create can detect it
+    await this.upsertLocationsInLocationStore(allLocations);
+
+    // Keep your existing behavior too: emit Location entities (useful for bookkeeping/searching)
     await this.connection.applyMutation({
       type: 'full',
       entities: allLocations.map(location => ({
@@ -154,131 +251,8 @@ export class MonorepoGitlabEntityProvider implements EntityProvider {
       })),
     });
 
-    // 2) FIX for Import/Refresh + /api/catalog/locations:
-    // Register these discovered URLs as real "locations" in LocationService too.
-    await this.syncDiscoveredLocationsToLocationService(allLocations);
-
     this.logger.info(
-      `Refresh completed: published ${allLocations.length} location(s)`,
+      `[${this.getProviderName()}] Refresh finished: ${allLocations.length} locations, ${(Date.now() - started) / 1000}s`,
     );
-  }
-
-  private async fetchGroupsConfig(): Promise<MonorepoGroupsConfig> {
-    const raw = await this.client.getRawFile(
-      this.config.groupsConfig.projectPath,
-      this.config.groupsConfig.filePath,
-      this.config.groupsConfig.ref,
-    );
-
-    const parsed = JSON.parse(raw) as MonorepoGroupsConfig;
-    if (!parsed.version || !Array.isArray(parsed.groups)) {
-      throw new Error('Invalid monorepo-config.json structure');
-    }
-    return parsed;
-  }
-
-  private async processGroup(group: MonorepoGroupConfig): Promise<LocationSpec[]> {
-    const out: LocationSpec[] = [];
-
-    // projects directly under group.path
-    const projects = await this.client.listGroupProjects(group.path, {
-      includeSubgroups: false, // we handle subgroups ourselves if includeSubgroups=true
-      includeArchived: this.config.includeArchivedRepos ?? false,
-      skipForked: this.config.skipForkedRepos ?? true,
-    });
-
-    for (const project of projects) {
-      const locations = await this.processProject(project, group);
-      out.push(...locations);
-    }
-
-    if (group.includeSubgroups) {
-      const subgroups = await this.client.listSubgroups(group.path);
-      for (const sg of subgroups) {
-        // recurse subgroup projects
-        const sgProjects = await this.client.listGroupProjects(sg.full_path, {
-          includeSubgroups: false,
-          includeArchived: this.config.includeArchivedRepos ?? false,
-          skipForked: this.config.skipForkedRepos ?? true,
-        });
-
-        for (const project of sgProjects) {
-          const locations = await this.processProject(project, group);
-          out.push(...locations);
-        }
-      }
-    }
-
-    return out;
-  }
-
-  private async processProject(
-    project: GitlabProject,
-    group: MonorepoGroupConfig,
-  ): Promise<LocationSpec[]> {
-    const locations: LocationSpec[] = [];
-
-    // pick branch: group override > provider config > project default > main
-    const branch = group.branch || this.config.branch || project.default_branch || 'main';
-    const includePaths = group.includePaths?.length
-      ? group.includePaths
-      : this.config.includePaths ?? ['**/catalog-info.yaml'];
-
-    for (const pattern of includePaths) {
-      const matches = await this.client.findFilesByPattern(project.id, pattern, branch);
-
-      for (const file of matches) {
-        // IMPORTANT: keep your existing URL style (GitLab blob URL).
-        // (If you later want to make it even more "reader-friendly", you can switch to raw URLs.)
-        const locationUrl = `https://${this.config.host}/${project.path_with_namespace}/-/blob/${branch}/${file.path}`;
-
-        locations.push({
-          type: 'url',
-          target: locationUrl,
-          presence: 'optional',
-        });
-      }
-    }
-
-    return locations;
-  }
-
-  /**
-   * This is the missing piece for your UX issue.
-   * Import/Refresh uses LocationService entries, returned by /api/catalog/locations.
-   * So we also register each discovered URL as a "real location".
-   */
-  private async syncDiscoveredLocationsToLocationService(
-    locations: LocationSpec[],
-  ): Promise<void> {
-    const uniqueTargets = Array.from(new Set(locations.map(l => l.target)));
-
-    for (const target of uniqueTargets) {
-      try {
-        const resp = await fetch(`${this.config.backstageBaseUrl}/api/catalog/locations`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${this.config.backstageCatalogBearerToken}`,
-          },
-          body: JSON.stringify({
-            type: 'url',
-            target,
-            presence: 'optional',
-          }),
-        });
-
-        // 409 usually means "already exists" (depends on version); treat as ok.
-        if (resp.status === 409) continue;
-
-        if (!resp.ok) {
-          const body = await resp.text().catch(() => '');
-          this.logger.warn(`Failed to register location ${target}: ${resp.status} ${body}`);
-          continue;
-        }
-      } catch (e) {
-        this.logger.warn(`Failed to register location ${target}: ${String(e)}`);
-      }
-    }
   }
 }

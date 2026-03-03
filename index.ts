@@ -1,8 +1,8 @@
-// packages/backend/src/modules/catalog-monorepo-gitlab/index.ts
-import { createBackendModule } from '@backstage/backend-plugin-api';
+// packages/backend/src/plugins/catalog-monorepo-gitlab/index.ts
+import { coreServices, createBackendModule } from '@backstage/backend-plugin-api';
 import { catalogProcessingExtensionPoint } from '@backstage/plugin-catalog-node/alpha';
-import { coreServices } from '@backstage/backend-plugin-api';
 import { MonorepoGitlabEntityProvider } from './MonorepoGitlabEntityProvider';
+import { GitlabBackendClient } from './GitlabBackendClient';
 
 export const catalogModuleMonorepoGitlab = createBackendModule({
   pluginId: 'catalog',
@@ -10,19 +10,44 @@ export const catalogModuleMonorepoGitlab = createBackendModule({
   register(env) {
     env.registerInit({
       deps: {
-        catalog: catalogProcessingExtensionPoint,
         config: coreServices.rootConfig,
         logger: coreServices.logger,
+        scheduler: coreServices.scheduler,
+        catalog: catalogProcessingExtensionPoint,
       },
-      async init({ catalog, config, logger }) {
-        const providers = MonorepoGitlabEntityProvider.fromConfig({
-          config,
+      async init({ config, logger, scheduler, catalog }) {
+        const providerConfig = config.getConfig('catalog.providers.monorepoProvider');
+
+        const host = providerConfig.getString('host');
+        const token = providerConfig.getString('token');
+
+        const backstageBaseUrl = providerConfig.getOptionalString('backstageBaseUrl') ?? config.getString('backend.baseUrl');
+        const backstageCatalogBearerToken =
+          providerConfig.getOptionalString('backstageCatalogBearerToken') ??
+          process.env.BACKSTAGE_CATALOG_BEARER_TOKEN;
+
+        if (!backstageCatalogBearerToken) {
+          logger.warn(
+            '[monorepo-gitlab] BACKSTAGE_CATALOG_BEARER_TOKEN not set. Locations will NOT be registered into /api/catalog/locations; UI may allow re-import.',
+          );
+        }
+
+        const gitlabClient = new GitlabBackendClient({
+          host,
+          token,
           logger,
         });
 
-        for (const p of providers) {
-          catalog.addEntityProvider(p);
-        }
+        const provider = MonorepoGitlabEntityProvider.fromConfig({
+          providerConfig,
+          logger,
+          scheduler,
+          gitlabClient,
+          backstageBaseUrl,
+          backstageCatalogBearerToken,
+        });
+
+        catalog.addEntityProvider(provider);
       },
     });
   },

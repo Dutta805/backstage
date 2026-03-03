@@ -1,170 +1,129 @@
-// packages/backend/src/modules/catalog-monorepo-gitlab/GitlabBackendClient.ts
-import fetch from 'cross-fetch';
-import { minimatch } from 'minimatch';
-
-export type GitlabProject = {
-  id: number;
-  path_with_namespace: string;
-  default_branch?: string;
-  archived?: boolean;
-  forked_from_project?: unknown;
-};
-
-export type GitlabGroup = {
-  id: number;
-  full_path: string;
-};
-
-export type GitlabTreeItem = {
-  id?: string;
-  name: string;
-  type: 'tree' | 'blob';
-  path: string;
-  mode?: string;
-};
+// packages/backend/src/plugins/catalog-monorepo-gitlab/GitlabBackendClient.ts
+import { LoggerService } from '@backstage/backend-plugin-api';
+import fetch from 'node-fetch';
+import minimatch from 'minimatch';
 
 export type GitlabFileMatch = {
-  path: string;
+  projectId: number;
+  projectPath: string; // full_path (namespace/project)
+  ref: string;
+  filePath: string; // path inside repo
+};
+
+type Ctor = {
+  host: string; // e.g. natwest.gitlab-dedicated.com
+  token: string;
+  logger: LoggerService;
 };
 
 export class GitlabBackendClient {
-  constructor(
-    private readonly apiBase: string, // e.g. https://<host>/api/v4
-    private readonly token: string,
-  ) {}
+  private readonly apiBaseUrl: string;
+  private readonly token: string;
+  private readonly logger: LoggerService;
 
-  private async request<T>(path: string, init?: RequestInit): Promise<T> {
-    const url = `${this.apiBase}${path}`;
+  constructor(opts: Ctor) {
+    this.apiBaseUrl = `https://${opts.host}/api/v4`;
+    this.token = opts.token;
+    this.logger = opts.logger;
+  }
+
+  private async requestJson<T>(path: string, init?: RequestInit): Promise<T> {
+    const url = `${this.apiBaseUrl}${path}`;
     const resp = await fetch(url, {
       ...init,
       headers: {
-        ...(init?.headers ?? {}),
         'Content-Type': 'application/json',
-        Authorization: `Bearer ${this.token}`,
+        'PRIVATE-TOKEN': this.token,
+        ...(init?.headers ?? {}),
       },
     });
 
     if (!resp.ok) {
-      const body = await resp.text().catch(() => '');
-      throw new Error(`GitLab API ${resp.status} ${resp.statusText} for ${url}: ${body}`);
+      const text = await resp.text().catch(() => '');
+      throw new Error(`GitLab API ${resp.status} ${resp.statusText} for ${url}: ${text}`);
     }
+
     return (await resp.json()) as T;
   }
 
-  async getRawFile(projectPath: string, filePath: string, ref: string): Promise<string> {
-    // GitLab expects URL-encoded project path
-    const encodedProject = encodeURIComponent(projectPath);
-    const encodedFile = encodeURIComponent(filePath);
-    const path = `/projects/${encodedProject}/repository/files/${encodedFile}/raw?ref=${encodeURIComponent(
-      ref,
-    )}`;
-    const url = `${this.apiBase}${path}`;
-
+  private async requestText(path: string, init?: RequestInit): Promise<string> {
+    const url = `${this.apiBaseUrl}${path}`;
     const resp = await fetch(url, {
-      headers: { Authorization: `Bearer ${this.token}` },
+      ...init,
+      headers: {
+        'PRIVATE-TOKEN': this.token,
+        ...(init?.headers ?? {}),
+      },
     });
 
     if (!resp.ok) {
-      const body = await resp.text().catch(() => '');
-      throw new Error(`GitLab raw file fetch failed ${resp.status} for ${url}: ${body}`);
+      const text = await resp.text().catch(() => '');
+      throw new Error(`GitLab API ${resp.status} ${resp.statusText} for ${url}: ${text}`);
     }
+
     return await resp.text();
   }
 
-  async listGroupProjects(
-    groupPath: string,
-    opts: { includeSubgroups: boolean; includeArchived: boolean; skipForked: boolean },
-  ): Promise<GitlabProject[]> {
-    const encodedGroup = encodeURIComponent(groupPath);
-    const perPage = 100;
-    let page = 1;
-    const out: GitlabProject[] = [];
-
-    while (true) {
-      const qs = new URLSearchParams({
-        per_page: String(perPage),
-        page: String(page),
-        include_subgroups: String(opts.includeSubgroups),
-        archived: String(opts.includeArchived),
-      });
-      const items = await this.request<GitlabProject[]>(
-        `/groups/${encodedGroup}/projects?${qs.toString()}`,
-      );
-
-      const filtered = items.filter(p => {
-        if (opts.skipForked && p.forked_from_project) return false;
-        return true;
-      });
-
-      out.push(...filtered);
-
-      if (items.length < perPage) break;
-      page += 1;
-    }
-
-    return out;
+  async getProjectIdByPath(projectPath: string): Promise<number> {
+    const encoded = encodeURIComponent(projectPath);
+    const project = await this.requestJson<{ id: number }>(`/projects/${encoded}`);
+    return project.id;
   }
 
-  async listSubgroups(parentGroupPath: string): Promise<GitlabGroup[]> {
-    const encodedGroup = encodeURIComponent(parentGroupPath);
-    const perPage = 100;
-    let page = 1;
-    const out: GitlabGroup[] = [];
+  async getFile(params: { projectPath: string; filePath: string; ref: string }): Promise<string> {
+    const projectId = await this.getProjectIdByPath(params.projectPath);
+    const filePathEnc = encodeURIComponent(params.filePath);
+    const refEnc = encodeURIComponent(params.ref);
 
-    while (true) {
-      const qs = new URLSearchParams({ per_page: String(perPage), page: String(page) });
-      const items = await this.request<GitlabGroup[]>(
-        `/groups/${encodedGroup}/subgroups?${qs.toString()}`,
-      );
-      out.push(...items);
-      if (items.length < perPage) break;
-      page += 1;
+    // GitLab returns base64 content for repository files
+    const data = await this.requestJson<{ content: string; encoding: string }>(
+      `/projects/${projectId}/repository/files/${filePathEnc}?ref=${refEnc}`,
+    );
+
+    if (data.encoding !== 'base64') {
+      throw new Error(`Unexpected encoding for ${params.projectPath}/${params.filePath}: ${data.encoding}`);
     }
-
-    return out;
+    return Buffer.from(data.content, 'base64').toString('utf8');
   }
 
-  async getProject(projectPathOrId: string | number): Promise<GitlabProject> {
-    const encoded = encodeURIComponent(String(projectPathOrId));
-    return await this.request<GitlabProject>(`/projects/${encoded}`);
+  async listSubgroups(groupFullPath: string): Promise<Array<{ full_path: string }>> {
+    const enc = encodeURIComponent(groupFullPath);
+    // GitLab groups API expects numeric ID OR URL-encoded full path in some setups; most support full path.
+    // If yours doesn’t, change this to resolve group ID first.
+    return await this.requestJson(`/groups/${enc}/subgroups?per_page=100`);
+  }
+
+  async listGroupProjects(groupFullPath: string, opts?: { includeSubgroups?: boolean }): Promise<Array<{ id: number; path_with_namespace: string; archived: boolean; forked_from_project?: unknown }>> {
+    const enc = encodeURIComponent(groupFullPath);
+    const includeSubgroups = opts?.includeSubgroups ? 'true' : 'false';
+    return await this.requestJson(`/groups/${enc}/projects?per_page=100&include_subgroups=${includeSubgroups}`);
   }
 
   /**
-   * Finds files matching a glob pattern using repository tree + minimatch.
-   * pattern examples:
-   *  - "**/catalog-info.yaml"
-   *  - "services/*/catalog-info.yaml"
+   * ✅ IMPLEMENTED
+   * Uses repository tree (recursive) and filters by minimatch pattern e.g. "**/catalog-info.yaml"
    */
-  async findFilesByPattern(
-    projectId: number,
-    pattern: string,
-    ref: string,
-  ): Promise<GitlabFileMatch[]> {
-    const perPage = 100;
+  async findFilesByPattern(projectId: number, pattern: string, ref: string): Promise<string[]> {
+    const matches: string[] = [];
     let page = 1;
-    const matches: GitlabFileMatch[] = [];
 
-    // GitLab returns the full tree when recursive=true
     while (true) {
-      const qs = new URLSearchParams({
-        ref,
-        recursive: 'true',
-        per_page: String(perPage),
-        page: String(page),
-      });
+      const refEnc = encodeURIComponent(ref);
+      const items = await this.requestJson<
+        Array<{ type: 'blob' | 'tree'; path: string; name: string }>
+      >(`/projects/${projectId}/repository/tree?ref=${refEnc}&recursive=true&per_page=100&page=${page}`);
 
-      const items = await this.request<GitlabTreeItem[]>(
-        `/projects/${encodeURIComponent(String(projectId))}/repository/tree?${qs.toString()}`,
-      );
+      if (!items.length) break;
 
-      for (const item of items) {
-        if (item.type !== 'blob') continue;
-        if (minimatch(item.path, pattern, { dot: true })) {
-          matches.push({ path: item.path });
+      for (const it of items) {
+        if (it.type !== 'blob') continue;
+        if (minimatch(it.path, pattern, { dot: true, nocase: false })) {
+          matches.push(it.path);
         }
       }
 
-      if (items.length < perPage) break;
+      // If results are always exactly 100, continue; otherwise done.
+      if (items.length < 100) break;
       page += 1;
     }
 
