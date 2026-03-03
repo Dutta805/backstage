@@ -18,6 +18,9 @@ catalog:
           includePaths:
             - "**/catalog-info.yaml"
 
+          backstageBaseUrl: http://localhost:7007
+          backstageCatalogBearerToken: ${BACKSTAGE_CATALOG_BEARER_TOKEN}
+
           schedule:
             frequency:
               minutes: 5
